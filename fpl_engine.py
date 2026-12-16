@@ -322,3 +322,65 @@ class FPLMoneyLeague:
                     break # Move to the next missing starter
                     
         return points
+
+    def get_cumulative_earnings(self, start_gw=1, end_gw=None):
+        """
+        Fast cumulative earnings builder using the /history/ endpoint (1 API call per manager)
+        and the league's existing _build_standings_table logic.
+        """
+        if end_gw is None:
+            end_gw, _, _ = self.get_gameweek_info()
+
+        managers = self.get_managers()
+        if not managers:
+            return pd.DataFrame()
+
+        # 1. Fetch each manager's ENTIRE season history in 1 call per manager
+        histories = {}
+        for m in managers:
+            url = f"https://fantasy.premierleague.com/api/entry/{m['Team ID']}/history/"
+            data = self._get_data(url)
+            if data and 'current' in data:
+                # Map event (GW) -> week dict for instant lookup
+                histories[m['Team ID']] = {w['event']: w for w in data['current']}
+
+        # 2. Loop through each GW and reuse your existing _build_standings_table!
+        all_weeks = []
+        for gw in range(start_gw, end_gw + 1):
+            gw_managers = []
+            for m in managers:
+                tid = m['Team ID']
+                week = histories.get(tid, {}).get(gw)
+                if week:
+                    gw_managers.append({
+                        'Team ID': tid,
+                        'Manager': m['Manager'],
+                        'Team Name': m['Team Name'],
+                        'GW Points': week['points'],
+                        'Hits': int(week['event_transfers_cost']) * -1,
+                        'Bench': int(week['points_on_bench']),
+                        'Total': week['total_points']
+                    })
+
+            if gw_managers:
+                # Reuses your exact tie-breakers and self.weekly_prize_mapping!
+                gw_table = self._build_standings_table(gw_managers, gw)
+                gw_table['GW'] = gw
+                # Keep Team ID so we can sort by seniority if needed
+                id_map = {m['Manager']: m['Team ID'] for m in managers}
+                gw_table['Team ID'] = gw_table['Manager'].map(id_map)
+                all_weeks.append(gw_table)
+
+        if not all_weeks:
+            return pd.DataFrame()
+
+        full_df = pd.concat(all_weeks, ignore_index=True)
+        full_df['Display Name'] = full_df['Manager'] + " (" + full_df['Team Name'] + ")"
+        
+        # Sort chronologically per manager to compute cumulative earnings
+        full_df = full_df.sort_values(by=['Team ID', 'GW']).reset_index(drop=True)
+        full_df['Cumulative Cash'] = full_df.groupby('Display Name')['GW Cash'].cumsum()
+        full_df['GW Win'] = (full_df['GW Rank'] == 1).astype(int)
+        full_df['Cumulative Wins'] = full_df.groupby('Display Name')['GW Win'].cumsum()
+
+        return full_df
